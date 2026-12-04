@@ -106,7 +106,7 @@ static SmallVector<Value> createTileZeros(OpBuilder &rewriter, Location loc,
   rewriter.setInsertionPoint(loop);
   // The block-scale registers are only consumed by the f8 MX outer products.
   if (ipType.isF8E5M2() || ipType.isF8E4M3FN())
-    ace::BSRInitOp::create(rewriter, loc);
+    ace::BlockScaleInitOp::create(rewriter, loc);
 
   SmallVector<Value> loopItrArgs;
   auto zeroTileType = amx::TileType::get({16, 16}, opType);
@@ -688,10 +688,13 @@ static Value createTileMulOutProdOp(OpBuilder &rewriter, Location loc,
                                     unsigned numCols) {
   if (ipType.isBF16())
     return ace::TileMulFOutProdOp::create(rewriter, loc, lhs, rhs, acc,
-                                          /*scale=*/IntegerAttr());
+                                          /*scaleSel=*/IntegerAttr());
 
   if (ipType.isSignlessInteger(8))
-    return ace::TileMulIOutProdOp::create(rewriter, loc, lhs, rhs, acc);
+    return ace::TileMulIOutProdOp::create(rewriter, loc, lhs, rhs, acc,
+                                          /*isZextLhs=*/false,
+                                          /*isZextRhs=*/false,
+                                          /*scaleSel=*/IntegerAttr());
 
   // Matched-type f8E5M2 (bf8) and f8E4M3FN (hf8) outer products; the mixed
   // bf8/hf8 forms are left for future work. The MX scale immediate selects the
@@ -1050,6 +1053,10 @@ struct VectorContractToACEOuterProduct
       ops.push_back(contract);
     }
 
+    if (ops.size() <= 1)
+      return rewriter.notifyMatchFailure(
+          contractOp, "Expected two or more valid contract operation.");
+
     if (ops.size() != (M / 16) * (N / 16))
       return rewriter.notifyMatchFailure(
           contractOp, "Expected one 16x16 contract per accumulator tile.");
@@ -1213,74 +1220,121 @@ struct VectorContractToACEOuterProduct
       r[3] = vector::ShuffleOp::create(rewriter, loc, rowTy, a1, a3, odd);
     };
 
+    // Groups 4 (bf16) and 6 pack A with vnniShuffle, whose lane-local
+    // interleave spreads the M rows of a block of `aGroup` tiles: tile k, row
+    // 4h + q holds block row 4 * aGroup * h + 4k + q. i8/f8 rows past the last
+    // full 64-row block are packed in natural order.
+    bool permutedA = group == 6 || (group == 4 && ipType.isBF16());
+    unsigned aGroup = ipType.isBF16() ? 2 : 4;
+    unsigned permutedTileRows = permutedA ? (M / (16 * aGroup)) * aGroup : 0;
+    Value c4 = permutedA ? arith::ConstantIndexOp::create(rewriter, loc, 4)
+                         : Value();
+
+    auto vectorType = mlir::VectorType::get({16, 16}, opType);
+    auto map = AffineMap::getMinorIdentityMap(
+        bufferType.getRank(), vectorType.getRank(), rewriter.getContext());
+    SmallVector<bool> inBounds(vectorType.getRank(), true);
+
+    // Forwards the staged buffers of tiles [first, last) to the result users.
+    auto forwardResults = [&](unsigned first, unsigned last) {
+      Value padding = ub::PoisonOp::create(rewriter, loc, opType);
+      for (unsigned t = first; t < last; t++) {
+        auto vec = vector::TransferReadOp::create(
+            rewriter, loc, vectorType, allocas[t], ValueRange{c0, c0}, padding,
+            map, inBounds);
+
+        Value resultWrite = contractionUsersAfterYield(ops[t].getResult());
+        if (auto vecType = llvm::dyn_cast<VectorType>(resultWrite.getType())) {
+          auto vecRow =
+              mlir::vector::ShapeCastOp::create(rewriter, loc, vecType, vec);
+          rewriter.replaceAllUsesWith(resultWrite, vecRow);
+        }
+      }
+    };
+
     // Process up to 4 tiles of the same tile-row per loop over the 16 rows.
     for (unsigned tileRow = 0; tileRow < M / 16; tileRow++) {
+      bool rowPermuted = tileRow < permutedTileRows;
       for (unsigned col = 0; col < numCols; col += 4) {
         unsigned start = tileRow * numCols + col;
         unsigned count = std::min(4u, numCols - col);
 
+        // Permuted tile rows iterate q and unroll h, so that each group of
+        // 4 rows has a static destination tile.
         scf::ForOp::create(
-            rewriter, loc, c0, c16, one, ValueRange{},
+            rewriter, loc, c0, rowPermuted ? c4 : c16, one, ValueRange{},
             [&](OpBuilder &nestedBuilder, Location loc, Value iv,
                 ValueRange iterArgs) {
-              Value rowIdx = arith::IndexCastOp::create(
-                  rewriter, loc, rewriter.getI32Type(), iv);
+              for (unsigned h = 0; h < (rowPermuted ? 4u : 1u); h++) {
+                Value srcRow = iv;
+                Value dstRow = iv;
+                unsigned dstStart = start;
+                if (rowPermuted) {
+                  unsigned blockRow =
+                      4 * aGroup * h + 4 * (tileRow % aGroup);
+                  unsigned dstTileRow =
+                      (tileRow / aGroup) * aGroup + blockRow / 16;
+                  srcRow = arith::AddIOp::create(
+                      rewriter, loc, iv,
+                      arith::ConstantIndexOp::create(rewriter, loc, 4 * h));
+                  dstRow = arith::AddIOp::create(
+                      rewriter, loc, iv,
+                      arith::ConstantIndexOp::create(rewriter, loc,
+                                                     blockRow % 16));
+                  dstStart = dstTileRow * numCols + col;
+                }
 
-              SmallVector<Value> rows;
-              for (unsigned t = 0; t < count; t++) {
-                auto mov = amx::TileMovRowOp::create(
-                    rewriter, loc, VectorType::get({16}, rewriter.getI32Type()),
-                    c16I16, c64I16, dps[start + t], rowIdx);
-                rows.push_back(
-                    vector::BitCastOp::create(rewriter, loc, rowTy, mov));
-              }
+                Value rowIdx = arith::IndexCastOp::create(
+                    rewriter, loc, rewriter.getI32Type(), srcRow);
 
-              if (permutedB && ipType.isBF16()) {
-                for (unsigned t = 0; t < count; t += 2)
-                  fixPair(rows[t], rows[t + 1]);
-              } else if (permutedB && col + 4 <= fullQuadCols) {
-                fixQuad(rows);
-              }
+                SmallVector<Value> rows;
+                for (unsigned t = 0; t < count; t++) {
+                  auto mov = amx::TileMovRowOp::create(
+                      rewriter, loc,
+                      VectorType::get({16}, rewriter.getI32Type()), c16I16,
+                      c64I16, dps[start + t], rowIdx);
+                  rows.push_back(
+                      vector::BitCastOp::create(rewriter, loc, rowTy, mov));
+                }
 
-              indicesAcc[indicesAcc.size() - 2] = iv;
-              indicesAcc[indicesAcc.size() - 1] = c0;
+                if (permutedB && ipType.isBF16()) {
+                  for (unsigned t = 0; t < count; t += 2)
+                    fixPair(rows[t], rows[t + 1]);
+                } else if (permutedB && col + 4 <= fullQuadCols) {
+                  fixQuad(rows);
+                }
 
-              for (unsigned t = 0; t < count; t++) {
-                Value valueC = vector::LoadOp::create(
-                    rewriter, loc, rowTy, subviews[start + t], indicesAcc);
-                Value sum =
-                    ipType.isSignlessInteger(8)
-                        ? arith::AddIOp::create(rewriter, loc, rows[t], valueC)
-                              .getResult()
-                        : arith::AddFOp::create(rewriter, loc, rows[t], valueC)
-                              .getResult();
-                vector::StoreOp::create(rewriter, loc, sum, allocas[start + t],
-                                        ValueRange{iv, c0});
+                indicesAcc[indicesAcc.size() - 2] = dstRow;
+                indicesAcc[indicesAcc.size() - 1] = c0;
+
+                for (unsigned t = 0; t < count; t++) {
+                  Value valueC = vector::LoadOp::create(
+                      rewriter, loc, rowTy, subviews[dstStart + t], indicesAcc);
+                  Value sum =
+                      ipType.isSignlessInteger(8)
+                          ? arith::AddIOp::create(rewriter, loc, rows[t],
+                                                  valueC)
+                                .getResult()
+                          : arith::AddFOp::create(rewriter, loc, rows[t],
+                                                  valueC)
+                                .getResult();
+                  vector::StoreOp::create(rewriter, loc, sum,
+                                          allocas[dstStart + t],
+                                          ValueRange{dstRow, c0});
+                }
               }
 
               scf::YieldOp::create(nestedBuilder, loc);
             });
 
-        auto vectorType = mlir::VectorType::get({16, 16}, opType);
-        Value padding = ub::PoisonOp::create(rewriter, loc, opType);
-        auto map = AffineMap::getMinorIdentityMap(
-            bufferType.getRank(), vectorType.getRank(), rewriter.getContext());
-        SmallVector<bool> inBounds(vectorType.getRank(), true);
-
-        for (unsigned t = start; t < start + count; t++) {
-          auto vec = vector::TransferReadOp::create(
-              rewriter, loc, vectorType, allocas[t], ValueRange{c0, c0},
-              padding, map, inBounds);
-
-          Value resultWrite = contractionUsersAfterYield(ops[t].getResult());
-          if (auto vecType =
-                  llvm::dyn_cast<VectorType>(resultWrite.getType())) {
-            auto vecRow =
-                mlir::vector::ShapeCastOp::create(rewriter, loc, vecType, vec);
-            rewriter.replaceAllUsesWith(resultWrite, vecRow);
-          }
-        }
+        if (!rowPermuted)
+          forwardResults(start, start + count);
       }
+
+      // A permuted block fills its buffers across all of its tile rows.
+      if (rowPermuted && tileRow % aGroup == aGroup - 1)
+        forwardResults((tileRow + 1 - aGroup) * numCols,
+                       (tileRow + 1) * numCols);
     }
     return success();
   }
